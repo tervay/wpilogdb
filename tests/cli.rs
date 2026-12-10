@@ -1,0 +1,360 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+const S: u64 = 1_000_000;
+
+struct Writer {
+    buf: Vec<u8>,
+    next: u32,
+}
+
+impl Writer {
+    fn new() -> Writer {
+        let mut buf = b"WPILOG\x00\x01".to_vec();
+        buf.extend(lp(b"AdvantageKit"));
+        Writer { buf, next: 1 }
+    }
+
+    fn append(&mut self, entry: u32, micros: u64, data: &[u8]) {
+        self.buf.push(0x7f);
+        self.buf.extend(entry.to_le_bytes());
+        self.buf.extend((data.len() as u32).to_le_bytes());
+        self.buf.extend(micros.to_le_bytes());
+        self.buf.extend(data);
+    }
+
+    fn start(&mut self, name: &str, ty: &str) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        let mut d = vec![0];
+        d.extend(id.to_le_bytes());
+        [name, ty, ""]
+            .iter()
+            .for_each(|s| d.extend(lp(s.as_bytes())));
+        self.append(0, 0, &d);
+        id
+    }
+
+    fn series(&mut self, name: &str, ty: &str, points: &[(u64, Vec<u8>)]) {
+        let id = self.start(name, ty);
+        points.iter().for_each(|(t, d)| self.append(id, *t, d));
+    }
+}
+
+fn lp(s: &[u8]) -> Vec<u8> {
+    [&(s.len() as u32).to_le_bytes()[..], s].concat()
+}
+
+fn b(v: bool) -> Vec<u8> {
+    vec![v as u8]
+}
+
+fn i(v: i64) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn d(values: &[f64]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn match_log(extra: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.series(
+        "/DriverStation/EventName",
+        "string",
+        &[(S, b"".to_vec()), (2 * S, b"TEST".to_vec())],
+    );
+    w.series(
+        "/DriverStation/MatchType",
+        "int64",
+        &[(S, i(0)), (2 * S, i(2))],
+    );
+    w.series(
+        "/DriverStation/MatchNumber",
+        "int64",
+        &[(S, i(0)), (2 * S, i(5))],
+    );
+    w.series(
+        "/DriverStation/FMSAttached",
+        "boolean",
+        &[(S, b(false)), (2 * S, b(true))],
+    );
+    w.series("/RealMetadata/GitSHA", "string", &[(S, b"abc123".to_vec())]);
+    w.series(
+        "/DriverStation/Enabled",
+        "boolean",
+        &[
+            (S, b(false)),
+            (10 * S, b(true)),
+            (25 * S, b(false)),
+            (28 * S, b(true)),
+            (100 * S, b(false)),
+        ],
+    );
+    w.series(
+        "/DriverStation/Autonomous",
+        "boolean",
+        &[(S, b(false)), (10 * S, b(true)), (28 * S, b(false))],
+    );
+    w.series(
+        "/SystemStats/BrownedOut",
+        "boolean",
+        &[
+            (S, b(false)),
+            (50 * S, b(true)),
+            (51 * S, b(false)),
+            (70 * S, b(true)),
+        ],
+    );
+    w.series(
+        "/Shooter/Current",
+        "double",
+        &[(20 * S, d(&[30.0])), (40 * S, d(&[55.5]))],
+    );
+    w.series(
+        "/Shooter/Currents",
+        "double[]",
+        &[(45 * S, d(&[10.0, 80.25]))],
+    );
+    w.series(
+        "/RealOutputs/Commands/Phase",
+        "string",
+        &[(30 * S, b"Spinup".to_vec()), (60 * S, b"Shoot".to_vec())],
+    );
+    if extra {
+        w.series("/Extra", "double", &[(120 * S, d(&[1.0]))]);
+    } else {
+        w.series("/Extra", "double", &[]);
+    }
+    w.buf
+}
+
+fn practice_log() -> Vec<u8> {
+    let mut w = Writer::new();
+    w.series("/Shooter/Current", "double", &[(5 * S, d(&[12.0]))]);
+    w.buf
+}
+
+fn workspace(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("logs/event")).unwrap();
+    fs::create_dir_all(dir.join("logs/shop")).unwrap();
+    fs::write(dir.join("logs/event/q5.wpilog"), match_log(false)).unwrap();
+    fs::write(dir.join("logs/shop/practice.wpilog"), practice_log()).unwrap();
+    fs::write(dir.join("logs/shop/notes.txt"), "skip me").unwrap();
+    dir
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wpilogdb"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(dir: &Path, args: &[&str]) -> (String, String) {
+    let out = run(dir, args);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    (String::from_utf8(out.stdout).unwrap(), stderr)
+}
+
+fn sql(dir: &Path, query: &str) -> Vec<Value> {
+    ok(dir, &["sql", query])
+        .0
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn ingest_fills_logs_entries_and_records() {
+    let dir = workspace("ingest");
+    let (_, stderr) = ok(&dir, &["ingest", "logs"]);
+    assert_eq!(stderr.matches("loaded ").count(), 2, "{stderr}");
+    assert!(!stderr.contains("notes.txt"));
+    let logs = sql(
+        &dir,
+        "SELECT dir, file, event, match_type, match_number, match, fms, start, git_sha FROM logs ORDER BY file",
+    );
+    assert_eq!(
+        logs,
+        [
+            json!({"dir": "shop", "file": "practice.wpilog", "event": null, "match_type": "None", "match_number": null, "match": null, "fms": false, "start": 5.0, "git_sha": null}),
+            json!({"dir": "event", "file": "q5.wpilog", "event": "TEST", "match_type": "Qualification", "match_number": 5, "match": "Q5", "fms": true, "start": 1.0, "git_sha": "abc123"}),
+        ]
+    );
+    let values = sql(
+        &dir,
+        "SELECT r.name, r.t, r.num, r.str, r.json FROM records r JOIN logs l ON l.id = r.log
+         WHERE l.file = 'q5.wpilog' AND r.name IN ('/Shooter/Currents', '/RealOutputs/Commands/Phase', '/DriverStation/FMSAttached')
+         ORDER BY r.name, r.t",
+    );
+    assert_eq!(
+        values,
+        [
+            json!({"name": "/DriverStation/FMSAttached", "t": 1.0, "num": 0.0, "str": null, "json": null}),
+            json!({"name": "/DriverStation/FMSAttached", "t": 2.0, "num": 1.0, "str": null, "json": null}),
+            json!({"name": "/RealOutputs/Commands/Phase", "t": 30.0, "num": null, "str": "Spinup", "json": null}),
+            json!({"name": "/RealOutputs/Commands/Phase", "t": 60.0, "num": null, "str": "Shoot", "json": null}),
+            json!({"name": "/Shooter/Currents", "t": 45.0, "num": null, "str": null, "json": [10.0, 80.25]}),
+        ]
+    );
+    let entries = sql(
+        &dir,
+        "SELECT name, type, count FROM entries WHERE name GLOB '/Shooter/*' ORDER BY log, name",
+    );
+    assert_eq!(
+        entries,
+        [
+            json!({"name": "/Shooter/Current", "type": "double", "count": 2}),
+            json!({"name": "/Shooter/Currents", "type": "double[]", "count": 1}),
+            json!({"name": "/Shooter/Current", "type": "double", "count": 1}),
+        ]
+    );
+}
+
+#[test]
+fn ingest_skips_unchanged_and_reloads_changed() {
+    let dir = workspace("reingest");
+    ok(&dir, &["ingest", "logs"]);
+    let (_, stderr) = ok(&dir, &["ingest", "logs"]);
+    assert_eq!(stderr.matches("unchanged ").count(), 2, "{stderr}");
+    fs::write(dir.join("logs/event/q5.wpilog"), match_log(true)).unwrap();
+    let (_, stderr) = ok(&dir, &["ingest", "logs"]);
+    assert_eq!(stderr.matches("loaded ").count(), 1, "{stderr}");
+    assert_eq!(
+        sql(&dir, "SELECT count(*) AS n FROM logs"),
+        [json!({"n": 2})]
+    );
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT count(*) AS n FROM records WHERE name = '/Extra'"
+        ),
+        [json!({"n": 1})]
+    );
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT count(*) AS n FROM entries WHERE name = '/Shooter/Currents'"
+        ),
+        [json!({"n": 1})]
+    );
+}
+
+#[test]
+fn filters_pass_through() {
+    let dir = workspace("filters");
+    ok(&dir, &["ingest", "logs", "-x", "/Shooter/*"]);
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT count(*) AS n FROM records WHERE name GLOB '/Shooter/*'"
+        ),
+        [json!({"n": 0})]
+    );
+    assert_eq!(
+        sql(&dir, "SELECT count(*) AS n FROM logs"),
+        [json!({"n": 2})]
+    );
+}
+
+#[test]
+fn periods() {
+    let dir = workspace("periods");
+    ok(&dir, &["ingest", "logs/event/q5.wpilog"]);
+    assert_eq!(
+        sql(&dir, "SELECT mode, start, stop FROM periods ORDER BY start"),
+        [
+            json!({"mode": "disabled", "start": 1.0, "stop": 10.0}),
+            json!({"mode": "auto", "start": 10.0, "stop": 25.0}),
+            json!({"mode": "disabled", "start": 25.0, "stop": 28.0}),
+            json!({"mode": "teleop", "start": 28.0, "stop": 100.0}),
+            json!({"mode": "disabled", "start": 100.0, "stop": 100.0}),
+        ]
+    );
+}
+
+fn recipe(name: &str) -> String {
+    let help = ok(Path::new("."), &["--help"]).0;
+    let start = help.find(name).unwrap() + name.len();
+    help[start..]
+        .lines()
+        .skip(1)
+        .take_while(|l| l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn help_recipes_run() {
+    let dir = workspace("recipes");
+    ok(&dir, &["ingest", "logs"]);
+    let peak = recipe("Peak shooter current").replace("'wcmp_logfiles'", "'event'");
+    assert_eq!(
+        sql(&dir, &peak),
+        [
+            json!({"event": "TEST", "match": "Q5", "name": "/Shooter/Currents", "peak": 80.25}),
+            json!({"event": "TEST", "match": "Q5", "name": "/Shooter/Current", "peak": 55.5}),
+        ]
+    );
+    assert_eq!(
+        sql(&dir, &recipe("Every brownout")),
+        [
+            json!({"event": "TEST", "match": "Q5", "t": 50.0, "name": "/RealOutputs/Commands/Phase", "value": "Spinup"}),
+            json!({"event": "TEST", "match": "Q5", "t": 70.0, "name": "/RealOutputs/Commands/Phase", "value": "Shoot"}),
+        ]
+    );
+    assert_eq!(sql(&dir, &recipe("Find signals")).len(), 2);
+}
+
+#[test]
+fn sql_errors() {
+    let dir = workspace("errors");
+    let out = run(&dir, &["sql", "SELECT 1"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("run 'wpilogdb ingest' first"));
+    ok(&dir, &["ingest", "logs"]);
+    let out = run(&dir, &["sql", "SELECT * FROM nope"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nope"));
+}
+
+#[test]
+fn bad_log_is_reported_and_others_load() {
+    let dir = workspace("bad");
+    fs::write(dir.join("logs/event/broken.wpilog"), b"not a log").unwrap();
+    let out = run(&dir, &["ingest", "logs"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("broken.wpilog") && stderr.contains("not a valid wpilog"),
+        "{stderr}"
+    );
+    assert_eq!(
+        sql(&dir, "SELECT count(*) AS n FROM logs"),
+        [json!({"n": 2})]
+    );
+}
+
+#[test]
+fn usage() {
+    let dir = workspace("usage");
+    assert!(ok(&dir, &["--help"]).0.contains("Tables:"));
+    assert!(ok(&dir, &["--version"]).0.starts_with("wpilogdb "));
+    for args in [
+        &[][..],
+        &["ingest"],
+        &["sql"],
+        &["bogus"],
+        &["sql", "-e", "x"],
+    ] {
+        assert_eq!(run(&dir, args).status.code(), Some(2), "{args:?}");
+    }
+}

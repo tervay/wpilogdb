@@ -1,0 +1,101 @@
+# wpilogdb
+
+Query many WPILib `.wpilog` files at once with SQL. `wpilogdb` loads logs into a [DuckDB](https://duckdb.org/) database, and `wpilogdb sql` prints the results as JSON Lines. It is built for AI agents (and people) who need to ask questions across a whole event, like "peak shooter current in every match" or "every brownout and what was running".
+
+It is one self-contained executable. DuckDB and the [wpilog2json](https://github.com/tervay/wpilog2json) decoder are built in.
+
+## Install
+
+On macOS or Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tervay/wpilogdb/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/tervay/wpilogdb/main/install.ps1 | iex
+```
+
+The script downloads the latest release to `~/.local/bin/wpilogdb` (on Windows, `%LOCALAPPDATA%\Programs\wpilogdb\wpilogdb.exe`) and adds that folder to your PATH. To update, run `wpilogdb update`.
+
+## Usage
+
+```sh
+wpilogdb ingest PATH... [--db FILE] [-e GLOB ...] [-x GLOB ...]
+wpilogdb sql QUERY [--db FILE]
+wpilogdb update
+```
+
+`ingest` loads `.wpilog` files. A folder is searched recursively. The database defaults to `./wpilogdb.duckdb`. A log whose path, size and modification time are unchanged is skipped, and a changed log is loaded again, so you can re-run `ingest` after copying new logs in. `-e` and `-x` work like they do in wpilog2json: they keep or skip entries by name, for example `-x '*/Vision/*'` to keep the database small.
+
+`sql` runs one DuckDB query and prints one JSON object per row.
+
+```sh
+wpilogdb ingest ~/logs/necmp ~/logs/wcmp
+wpilogdb sql "SELECT event, match, stop - start AS seconds FROM logs ORDER BY path"
+```
+
+As a rough guide, 67 AdvantageKit match logs (95M records) load in about 25 seconds and make a 1.4 GB database. Most queries take well under a second.
+
+## Tables
+
+| Table | Columns | |
+|---|---|---|
+| `logs` | `id, path, dir, file, event, match_type, match_number, match, fms, start, stop, git_sha, size, mtime` | One row per log. `dir` is the parent folder's name. `match` is like `Q98` or `E15`. Event and match info come from the DriverStation (or `NT:/FMSInfo`) signals in the log. |
+| `entries` | `log, name, type, metadata, count, first, last` | One row per signal per log, as in `wpilog2json info`. |
+| `records` | `log, t, name, num, str, json` | One row per logged value. `t` is in seconds. `num` holds numbers, and booleans as 1/0. `str` holds strings. `json` holds arrays, structs and JSON values. |
+| `periods` | `log, mode, start, stop` | Spans of `auto`, `teleop` and `disabled`, built from the Enabled and Autonomous signals. |
+
+Join `logs` to the other tables on `logs.id = records.log`. Match signal names with `GLOB` or `ILIKE`. JSON values can be read with DuckDB's JSON functions, for example `json::DOUBLE[]` or `json->>'$.translation.x'`.
+
+## Examples
+
+Peak shooter current in every WCMP match, including `double[]` signals:
+
+```sql
+SELECT l.event, l.match, r.name, max(coalesce(r.num, list_max(r.json::DOUBLE[]))) AS peak
+FROM records r JOIN logs l ON l.id = r.log
+WHERE l.dir = 'wcmp_logfiles' AND r.name GLOB '/Shooter/*Current*'
+GROUP BY ALL ORDER BY peak DESC
+```
+
+Every brownout, and the latest value of each command output at that moment:
+
+```sql
+WITH b AS (
+  SELECT log, t FROM (
+    SELECT log, t, num, lag(num) OVER (PARTITION BY log ORDER BY t) AS prev
+    FROM records WHERE name = '/SystemStats/BrownedOut')
+  WHERE num = 1 AND prev IS DISTINCT FROM 1)
+SELECT l.event, l.match, b.t, r.name, arg_max(coalesce(r.str, r.num::VARCHAR, r.json::VARCHAR), r.t) AS value
+FROM b JOIN logs l ON l.id = b.log
+JOIN records r ON r.log = b.log AND r.t <= b.t AND r.name GLOB '/RealOutputs/Commands/*'
+GROUP BY ALL ORDER BY l.event, l.match, b.t, r.name
+```
+
+Lowest battery voltage during enabled teleop, per match:
+
+```sql
+SELECT l.match, min(r.num) AS volts
+FROM records r JOIN periods p ON p.log = r.log AND r.t >= p.start AND r.t < p.stop
+JOIN logs l ON l.id = r.log
+WHERE p.mode = 'teleop' AND r.name = '/SystemStats/BatteryVoltage'
+GROUP BY ALL ORDER BY volts
+```
+
+The database is an ordinary DuckDB file, so the `duckdb` CLI and DuckDB libraries can open it too.
+
+## Development
+
+```sh
+cargo test
+cargo build --release
+```
+
+The first build compiles DuckDB and takes a few minutes. Push a tag such as `v0.1.0` to build binaries for Linux (x86_64 and arm64), Windows, and macOS (arm64 and x86_64) and attach them to a GitHub release.
+
+## License
+
+[MIT](LICENSE)

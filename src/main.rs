@@ -3,11 +3,14 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
 use duckdb::{AccessMode, Config, Connection, params};
 
 const SCHEMA: &str = include_str!("schema.sql");
+const INGEST_WORKERS: usize = 4;
 
 const HELP: &str = r#"Query many WPILib .wpilog files at once with SQL (DuckDB).
 
@@ -269,12 +272,39 @@ fn ingest(db: &Path, paths: &[PathBuf], filters: &[String]) -> Result<bool, Stri
     }
     let conn = Connection::open(db).map_err(|e| e.to_string())?;
     conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    let conns = (0..INGEST_WORKERS)
+        .map(|_| conn.try_clone())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     let tmp = std::env::temp_dir().join(format!("wpilogdb-{}", std::process::id()));
-    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let (logs, next) = (&logs, &AtomicUsize::new(0));
+    let results: Vec<_> = thread::scope(|s| {
+        let workers: Vec<_> = conns
+            .into_iter()
+            .enumerate()
+            .map(|(i, conn)| {
+                let tmp = tmp.join(i.to_string());
+                s.spawn(move || work(&conn, logs, next, filters, &tmp))
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    results.into_iter().try_fold(true, |ok, r| Ok(r? && ok))
+}
+
+fn work(
+    conn: &Connection,
+    logs: &[PathBuf],
+    next: &AtomicUsize,
+    filters: &[String],
+    tmp: &Path,
+) -> Result<bool, String> {
+    fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let mut ok = true;
-    for log in &logs {
+    while let Some(log) = logs.get(next.fetch_add(1, Relaxed)) {
         let started = Instant::now();
-        match load(&conn, log, filters, &tmp) {
+        match load(conn, log, filters, tmp) {
             Ok(Some(n)) => eprintln!(
                 "loaded {} ({n} records, {:.1}s)",
                 log.display(),
@@ -287,7 +317,6 @@ fn ingest(db: &Path, paths: &[PathBuf], filters: &[String]) -> Result<bool, Stri
             }
         }
     }
-    let _ = fs::remove_dir(&tmp);
     Ok(ok)
 }
 

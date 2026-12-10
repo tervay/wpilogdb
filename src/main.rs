@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -8,9 +9,10 @@ use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
 use duckdb::{AccessMode, Config, Connection, params};
+use memchr::{memchr, memchr_iter, memmem};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const INGEST_WORKERS: usize = 4;
+const INGEST_WORKERS: usize = 6;
 
 const HELP: &str = r#"Query many WPILib .wpilog files at once with SQL (DuckDB).
 
@@ -86,8 +88,7 @@ SELECT ?, t, name,
     CASE json_type(value) WHEN 'VARCHAR' THEN value->>'$' END,
     CASE WHEN json_type(value) IN ('ARRAY', 'OBJECT') THEN value END
 FROM read_json({file}, format = 'newline_delimited',
-    columns = {t: 'DOUBLE', name: 'VARCHAR', value: 'JSON'})
-ORDER BY name, t";
+    columns = {t: 'DOUBLE', name: 'VARCHAR', value: 'JSON'})";
 
 const LOAD_ENTRIES: &str = "
 INSERT INTO entries
@@ -182,15 +183,37 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
-fn decode(cmd: &str, log: &Path, filters: &[String], dest: &Path) -> Result<(), String> {
-    let mut out = BufWriter::new(File::create(dest).map_err(|e| e.to_string())?);
+fn decode(
+    cmd: &str,
+    log: &Path,
+    filters: &[String],
+    out: &mut (impl Write + Send),
+) -> Result<(), String> {
     let args = [cmd.into(), log.as_os_str().to_owned()]
         .into_iter()
         .chain(filters.iter().map(OsString::from));
-    match wpilog2json::run(args, &mut out) {
-        Ok(()) => out.flush().map_err(|e| e.to_string()),
-        Err(wpilog2json::Error::Fatal(m) | wpilog2json::Error::Usage(_, m)) => Err(m),
+    wpilog2json::run(args, out)
+        .map_err(|(wpilog2json::Error::Fatal(m) | wpilog2json::Error::Usage(_, m))| m)
+}
+
+fn group_by_name(json: &[u8], dest: &Path) -> io::Result<()> {
+    let mut groups: HashMap<&[u8], Vec<&[u8]>> = HashMap::new();
+    let value = memmem::Finder::new(b",\"value\":");
+    let mut start = 0;
+    for end in memchr_iter(b'\n', json) {
+        let line = &json[start..=end];
+        start = end + 1;
+        let from = memchr(b',', line).unwrap_or(0);
+        let to = value.find(&line[from..]).map_or(line.len(), |i| from + i);
+        groups.entry(&line[from..to]).or_default().push(line);
     }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_unstable_by_key(|(name, _)| *name);
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(dest)?);
+    for line in groups.into_iter().flat_map(|(_, lines)| lines) {
+        out.write_all(line)?;
+    }
+    out.flush()
 }
 
 fn load(
@@ -219,8 +242,17 @@ fn load(
         return Ok(None);
     }
     let (info, read) = (tmp.join("info.json"), tmp.join("read.json"));
-    decode("info", &path, filters, &info)?;
-    decode("read", &path, filters, &read)?;
+    let io = |e: io::Error| e.to_string();
+    decode(
+        "info",
+        &path,
+        filters,
+        &mut BufWriter::new(File::create(&info).map_err(io)?),
+    )?;
+    let mut json = Vec::new();
+    decode("read", &path, filters, &mut json)?;
+    group_by_name(&json, &read).map_err(io)?;
+    drop(json);
     let sql = |e: duckdb::Error| e.to_string();
     db.execute_batch("BEGIN").map_err(sql)?;
     let result = (|| {

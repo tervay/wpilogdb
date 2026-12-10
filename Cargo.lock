@@ -1455,6 +1455,7 @@ version = "0.1.0"
 dependencies = [
  "duckdb",
  "lexopt",
+ "memchr",
  "serde_json",
  "wpilog2json",
 ]

@@ -207,7 +207,8 @@ fn ingest_fills_logs_entries_and_records() {
     );
     let entries = sql(
         &dir,
-        "SELECT name, type, count FROM entries WHERE name GLOB '/Shooter/*' ORDER BY log, name",
+        "SELECT e.name, e.type, e.count FROM entries e JOIN logs l ON l.id = e.log
+         WHERE e.name GLOB '/Shooter/*' ORDER BY l.path, e.name",
     );
     assert_eq!(
         entries,

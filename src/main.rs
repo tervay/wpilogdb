@@ -2,17 +2,21 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
+use duckdb::arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray};
+use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::{AccessMode, Config, Connection, params};
-use memchr::{memchr, memchr_iter, memmem};
+use wpilog2json::Datum;
 
 const SCHEMA: &str = include_str!("schema.sql");
-const INGEST_WORKERS: usize = 6;
+const INGEST_WORKERS: usize = 12;
 
 const HELP: &str = r#"Query many WPILib .wpilog files at once with SQL (DuckDB).
 
@@ -79,16 +83,6 @@ Examples:
 "#;
 
 const VERSION: &str = concat!("wpilogdb ", env!("CARGO_PKG_VERSION"), "\n");
-
-const LOAD_RECORDS: &str = "
-INSERT INTO records
-SELECT ?, t, name,
-    CASE json_type(value) WHEN 'BOOLEAN' THEN value::BOOLEAN::DOUBLE
-        WHEN 'BIGINT' THEN value::DOUBLE WHEN 'UBIGINT' THEN value::DOUBLE WHEN 'DOUBLE' THEN value::DOUBLE END,
-    CASE json_type(value) WHEN 'VARCHAR' THEN value->>'$' END,
-    CASE WHEN json_type(value) IN ('ARRAY', 'OBJECT') THEN value END
-FROM read_json({file}, format = 'newline_delimited',
-    columns = {t: 'DOUBLE', name: 'VARCHAR', value: 'JSON'})";
 
 const LOAD_ENTRIES: &str = "
 INSERT INTO entries
@@ -196,24 +190,84 @@ fn decode(
         .map_err(|(wpilog2json::Error::Fatal(m) | wpilog2json::Error::Usage(_, m))| m)
 }
 
-fn group_by_name(json: &[u8], dest: &Path) -> io::Result<()> {
-    let mut groups: HashMap<&[u8], Vec<&[u8]>> = HashMap::new();
-    let value = memmem::Finder::new(b",\"value\":");
-    let mut start = 0;
-    for end in memchr_iter(b'\n', json) {
-        let line = &json[start..=end];
-        start = end + 1;
-        let from = memchr(b',', line).unwrap_or(0);
-        let to = value.find(&line[from..]).map_or(line.len(), |i| from + i);
-        groups.entry(&line[from..to]).or_default().push(line);
+enum Cell {
+    Null,
+    Num(f64),
+    Str(Range<usize>),
+    Json(Range<usize>),
+}
+
+#[derive(Default)]
+struct Records {
+    groups: Vec<(String, Vec<(f64, Cell)>)>,
+    text: String,
+}
+
+impl Records {
+    fn decode(log: &Path, filters: &[String]) -> Result<Records, String> {
+        let globs = |flag: &str| {
+            filters
+                .chunks(2)
+                .filter(|c| c[0] == flag)
+                .map(|c| c[1].clone())
+                .collect::<Vec<_>>()
+        };
+        let mut out = Records::default();
+        let (mut slots, mut by_name) = (Vec::new(), HashMap::new());
+        wpilog2json::records(log, &globs("-e"), &globs("-x"), |r| {
+            if r.index == slots.len() {
+                slots.push(*by_name.entry(r.name.to_string()).or_insert_with(|| {
+                    out.groups.push((r.name.to_string(), Vec::new()));
+                    out.groups.len() - 1
+                }));
+            }
+            let mut push = |s: &str| {
+                out.text.push_str(s);
+                out.text.len() - s.len()..out.text.len()
+            };
+            let cell = match r.value {
+                Datum::Num(n) if n.is_finite() => Cell::Num(n),
+                Datum::Null | Datum::Num(_) => Cell::Null,
+                Datum::Str(s) => Cell::Str(push(s)),
+                Datum::Json(s) => Cell::Json(push(s)),
+            };
+            out.groups[slots[r.index]].1.push((r.t as f64 / 1e6, cell));
+        })?;
+        out.groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_unstable_by_key(|(name, _)| *name);
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(dest)?);
-    for line in groups.into_iter().flat_map(|(_, lines)| lines) {
-        out.write_all(line)?;
+
+    fn append(&self, db: &Connection, id: i32) -> duckdb::Result<usize> {
+        let mut app = db.appender("records")?;
+        for (name, rows) in &self.groups {
+            for batch in rows.chunks(1 << 16) {
+                let text = |json: bool| -> ArrayRef {
+                    Arc::new(StringArray::from_iter(batch.iter().map(|(_, c)| match c {
+                        Cell::Str(r) if !json => Some(&self.text[r.clone()]),
+                        Cell::Json(r) if json => Some(&self.text[r.clone()]),
+                        _ => None,
+                    })))
+                };
+                let num = batch.iter().map(|(_, c)| match c {
+                    Cell::Num(n) => Some(*n),
+                    _ => None,
+                });
+                let (t, n) = (batch.iter().map(|(t, _)| *t), batch.len());
+                let batch = RecordBatch::try_from_iter([
+                    ("log", Arc::new(Int32Array::from(vec![id; n])) as ArrayRef),
+                    ("t", Arc::new(Float64Array::from_iter_values(t))),
+                    ("name", Arc::new(StringArray::from(vec![name.as_str(); n]))),
+                    ("num", Arc::new(Float64Array::from_iter(num))),
+                    ("str", text(false)),
+                    ("json", text(true)),
+                ])
+                .map_err(|e| duckdb::Error::ToSqlConversionFailure(e.into()))?;
+                app.append_record_batch(batch)?;
+            }
+        }
+        app.flush()?;
+        Ok(self.groups.iter().map(|(_, rows)| rows.len()).sum())
     }
-    out.flush()
 }
 
 fn load(
@@ -241,18 +295,14 @@ fn load(
     if old.is_some_and(|(_, s, m)| s == size && m == mtime) {
         return Ok(None);
     }
-    let (info, read) = (tmp.join("info.json"), tmp.join("read.json"));
-    let io = |e: io::Error| e.to_string();
+    let info = tmp.join("info.json");
     decode(
         "info",
         &path,
         filters,
-        &mut BufWriter::new(File::create(&info).map_err(io)?),
+        &mut BufWriter::new(File::create(&info).map_err(|e| e.to_string())?),
     )?;
-    let mut json = Vec::new();
-    decode("read", &path, filters, &mut json)?;
-    group_by_name(&json, &read).map_err(io)?;
-    drop(json);
+    let records = Records::decode(&path, filters)?;
     let sql = |e: duckdb::Error| e.to_string();
     db.execute_batch("BEGIN").map_err(sql)?;
     let result = (|| {
@@ -263,7 +313,7 @@ fn load(
             db.execute("DELETE FROM logs WHERE id = ?", [id])?;
         }
         let id: i32 = db.query_row("SELECT nextval('log_ids')", [], |r| r.get(0))?;
-        let count = db.execute(&LOAD_RECORDS.replace("{file}", &quoted(&read)), [id])?;
+        let count = records.append(db, id)?;
         db.execute(&LOAD_ENTRIES.replace("{file}", &quoted(&info)), [id])?;
         let name = |p: Option<&Path>| {
             p.map(|p| {
@@ -287,7 +337,6 @@ fn load(
         Ok(count)
     })();
     let _ = fs::remove_file(&info);
-    let _ = fs::remove_file(&read);
     match result {
         Ok(count) => db.execute_batch("COMMIT").map(|_| Some(count)).map_err(sql),
         Err(e) => {

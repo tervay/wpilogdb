@@ -1481,9 +1481,10 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wpilog2json"
-version = "0.11.0"
-source = "git+https://github.com/tervay/wpilog2json?tag=v0.11.0#48e5f51b6b3b4cc14afe83da770e300e41bd6efd"
+version = "0.13.0"
+source = "git+https://github.com/tervay/wpilog2json?tag=v0.13.0#cae41876688cc7895c830800f3fa4bd1fa101b35"
 dependencies = [
+ "flate2",
  "itoa",
  "lexopt",
  "libc",
@@ -1500,6 +1501,7 @@ name = "wpilogdb"
 version = "0.2.0"
 dependencies = [
  "duckdb",
+ "flate2",
  "lexopt",
  "serde_json",
  "wpilog2json",

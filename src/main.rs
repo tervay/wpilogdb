@@ -23,7 +23,7 @@ const HELP: &str = r#"Query many WPILib .wpilog files at once with SQL (DuckDB).
 Usage: wpilogdb <COMMAND> [OPTIONS]
 
 Commands:
-  ingest PATH...  Load .wpilog files, or folders of them (searched recursively)
+  ingest PATH...  Load .wpilog files, folders of them (searched recursively), or http(s) URLs of logs
   sql QUERY       Run a DuckDB SQL query and print one JSON object per row
   update          Replace this executable with the latest release
 
@@ -31,15 +31,19 @@ Options:
   --db FILE        Database file [default: wpilogdb.duckdb]
   -e, --entry GLOB    ingest: only load entries matching GLOB (repeatable)
   -x, --exclude GLOB  ingest: skip entries matching GLOB (repeatable)
+  --redownload     ingest: load URLs again even if they are already in the database
   -h, --help       Show this help
   -V, --version    Show the version
 
 Ingest skips logs whose path, size and mtime are unchanged, and reloads changed ones.
+A URL already in the database is skipped without downloading it; --redownload loads it again.
+URLs are downloaded to the temp folder (gunzipped if needed) and the copy is deleted once loaded.
 
 Tables:
   logs     id, path, dir, file, event, match_type, match_number, match, fms,
            start, stop, git_sha, size, mtime
            dir is the parent folder name (e.g. 'wcmp_logfiles'), match is like 'Q98' or 'E15',
+           for URLs path is the URL and dir/file are its last two '/' segments (use event instead)
            match_type is Practice|Qualification|Elimination|None, fms is true if FMS was attached
   entries  log, name, type, metadata, count, first, last
            one row per signal per log; use it to find signal names and types
@@ -109,7 +113,7 @@ FROM (
 enum Cmd {
     Help,
     Version,
-    Ingest(Vec<PathBuf>, Vec<String>),
+    Ingest(Vec<PathBuf>, Vec<String>, bool),
     Sql(String),
     Update,
 }
@@ -119,6 +123,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Cmd, PathBuf), lex
     let mut p = lexopt::Parser::from_args(args);
     let (mut cmd, mut db) = (None, PathBuf::from("wpilogdb.duckdb"));
     let (mut paths, mut filters, mut query) = (Vec::new(), Vec::new(), None);
+    let mut redownload = false;
     while let Some(arg) = p.next()? {
         match arg {
             Short('h') | Long("help") => return Ok((Cmd::Help, db)),
@@ -130,6 +135,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Cmd, PathBuf), lex
             Short('x') | Long("exclude") if cmd == Some("ingest") => {
                 filters.extend(["-x".into(), p.value()?.string()?])
             }
+            Long("redownload") if cmd == Some("ingest") => redownload = true,
             Value(v) if cmd.is_none() => {
                 cmd = Some(match v.to_str() {
                     Some("ingest") => "ingest",
@@ -145,7 +151,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Cmd, PathBuf), lex
     }
     let cmd = match cmd {
         Some("ingest") if paths.is_empty() => return Err("missing PATH".into()),
-        Some("ingest") => Cmd::Ingest(paths, filters),
+        Some("ingest") => Cmd::Ingest(paths, filters, redownload),
         Some("sql") => Cmd::Sql(query.ok_or("missing QUERY")?),
         Some(_) => Cmd::Update,
         None => return Err("missing command".into()),
@@ -153,7 +159,18 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Cmd, PathBuf), lex
     Ok((cmd, db))
 }
 
+fn url(path: &Path) -> Option<&str> {
+    path.to_str().filter(|p| wpilog2json::remote::is_url(p))
+}
+
 fn find(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    if url(path).is_some() {
+        // Two workers loading the same URL would share one cache file and delete it under each other.
+        if !out.iter().any(|p| p == path) {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
     if !path.is_dir() {
         out.push(path.to_path_buf());
         return Ok(());
@@ -275,34 +292,71 @@ fn load(
     log: &Path,
     filters: &[String],
     tmp: &Path,
+    redownload: bool,
 ) -> Result<Option<usize>, String> {
-    let path = std::path::absolute(log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
-    let size = meta.len() as i64;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_micros() as i64);
-    let shown = path.display().to_string();
-    let old: Option<(i32, i64, i64)> = db
+    let Some(url) = url(log) else {
+        let path = std::path::absolute(log).map_err(|e| format!("{}: {e}", log.display()))?;
+        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_micros() as i64);
+        let shown = path.display().to_string();
+        return load_file(
+            db,
+            &path,
+            shown,
+            meta.len() as i64,
+            Some(mtime),
+            filters,
+            tmp,
+        );
+    };
+    // A log's URL names one log that never changes, so a known URL is skipped without a request.
+    let known = db
+        .query_row("SELECT 1 FROM logs WHERE path = ?", [url], |_| Ok(()))
+        .is_ok();
+    if known && !redownload {
+        return Ok(None);
+    }
+    let file = wpilog2json::remote::fetch(url, redownload)?;
+    let size = fs::metadata(&file).map_err(|e| e.to_string())?.len() as i64;
+    let result = load_file(db, &file, url.to_string(), size, None, filters, tmp);
+    // Each download is a whole decompressed log, so keeping them would fill the temp folder.
+    let _ = fs::remove_file(&file);
+    result
+}
+
+/// Loads the log at `path` under the name `shown`, replacing an older row with that name
+/// unless its size and mtime match.
+fn load_file(
+    db: &Connection,
+    path: &Path,
+    shown: String,
+    size: i64,
+    mtime: Option<i64>,
+    filters: &[String],
+    tmp: &Path,
+) -> Result<Option<usize>, String> {
+    let old: Option<(i32, i64, Option<i64>)> = db
         .query_row(
             "SELECT id, size, mtime FROM logs WHERE path = ?",
             [&shown],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    if old.is_some_and(|(_, s, m)| s == size && m == mtime) {
+    if mtime.is_some() && old.is_some_and(|(_, s, m)| s == size && m == mtime) {
         return Ok(None);
     }
     let info = tmp.join("info.json");
     decode(
         "info",
-        &path,
+        path,
         filters,
         &mut BufWriter::new(File::create(&info).map_err(|e| e.to_string())?),
     )?;
-    let records = Records::decode(&path, filters)?;
+    let records = Records::decode(path, filters)?;
     let sql = |e: duckdb::Error| e.to_string();
     db.execute_batch("BEGIN").map_err(sql)?;
     let result = (|| {
@@ -328,8 +382,8 @@ fn load(
             params![
                 id,
                 shown,
-                name(path.parent()),
-                name(Some(&path)),
+                name(Path::new(&shown).parent()),
+                name(Some(Path::new(&shown))),
                 size,
                 mtime
             ],
@@ -346,7 +400,12 @@ fn load(
     }
 }
 
-fn ingest(db: &Path, paths: &[PathBuf], filters: &[String]) -> Result<bool, String> {
+fn ingest(
+    db: &Path,
+    paths: &[PathBuf],
+    filters: &[String],
+    redownload: bool,
+) -> Result<bool, String> {
     let mut logs = Vec::new();
     for path in paths {
         find(path, &mut logs).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -365,7 +424,7 @@ fn ingest(db: &Path, paths: &[PathBuf], filters: &[String]) -> Result<bool, Stri
             .enumerate()
             .map(|(i, conn)| {
                 let tmp = tmp.join(i.to_string());
-                s.spawn(move || work(&conn, logs, next, filters, &tmp))
+                s.spawn(move || work(&conn, logs, next, filters, &tmp, redownload))
             })
             .collect();
         workers.into_iter().map(|w| w.join().unwrap()).collect()
@@ -380,12 +439,13 @@ fn work(
     next: &AtomicUsize,
     filters: &[String],
     tmp: &Path,
+    redownload: bool,
 ) -> Result<bool, String> {
     fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let mut ok = true;
     while let Some(log) = logs.get(next.fetch_add(1, Relaxed)) {
         let started = Instant::now();
-        match load(conn, log, filters, tmp) {
+        match load(conn, log, filters, tmp, redownload) {
             Ok(Some(n)) => eprintln!(
                 "loaded {} ({n} records, {:.1}s)",
                 log.display(),
@@ -447,7 +507,7 @@ fn main() -> ExitCode {
             print!("{VERSION}");
             Ok(true)
         }
-        Cmd::Ingest(paths, filters) => ingest(&db, &paths, &filters),
+        Cmd::Ingest(paths, filters, redownload) => ingest(&db, &paths, &filters, redownload),
         Cmd::Sql(query) => sql(&db, &query).map(|_| true),
         Cmd::Update => {
             wpilog2json::update::update("tervay/wpilogdb", "wpilogdb", env!("CARGO_PKG_VERSION"))

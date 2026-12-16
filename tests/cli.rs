@@ -1,6 +1,10 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -152,6 +156,7 @@ fn workspace(name: &str) -> PathBuf {
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wpilogdb"))
         .current_dir(dir)
+        .env("TMPDIR", dir)
         .args(args)
         .output()
         .unwrap()
@@ -358,4 +363,130 @@ fn usage() {
     ] {
         assert_eq!(run(&dir, args).status.code(), Some(2), "{args:?}");
     }
+}
+
+/// Serves `body` to every request on a local port, like the Logs Worker does; returns the base URL
+/// and a request counter.
+fn serve(status: &str, headers: &str, body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (status, headers, counter) = (status.to_string(), headers.to_string(), hits.clone());
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                request.push(byte[0]);
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let head = format!(
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(&body);
+        }
+    });
+    (url, hits)
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+fn log_url(base: &str) -> String {
+    format!("{base}/api/logs/download?key=event/2026test/q5.wpilog.gz")
+}
+
+fn cached_downloads(dir: &Path) -> usize {
+    fs::read_dir(dir.join("wpilog2json"))
+        .into_iter()
+        .flatten()
+        .count()
+}
+
+#[test]
+fn ingest_url_loads_plain_and_gzipped() {
+    let gz = "Content-Encoding: gzip\r\n";
+    for (name, headers, body) in [
+        ("url-plain", "", match_log(false)),
+        ("url-gz", "", gzip(&match_log(false))),
+        ("url-gz-header", gz, gzip(&match_log(false))),
+    ] {
+        let dir = workspace(name);
+        let (base, _) = serve("200 OK", headers, body);
+        let url = log_url(&base);
+        let (_, stderr) = ok(&dir, &["ingest", &url]);
+        assert!(
+            stderr.contains(&format!("loaded {url}")),
+            "{name}: {stderr}"
+        );
+        assert_eq!(
+            sql(
+                &dir,
+                "SELECT path, dir, file, event, match, mtime FROM logs"
+            ),
+            [
+                json!({"path": url, "dir": "2026test", "file": "q5.wpilog.gz", "event": "TEST", "match": "Q5", "mtime": null})
+            ],
+            "{name}"
+        );
+        assert_eq!(
+            sql(
+                &dir,
+                "SELECT count(*) AS n FROM records WHERE name = '/Shooter/Current'"
+            ),
+            [json!({"n": 2})],
+            "{name}"
+        );
+        assert_eq!(cached_downloads(&dir), 0, "{name}: cached copy left behind");
+    }
+}
+
+#[test]
+fn ingest_url_skips_known_without_request() {
+    let dir = workspace("url-rerun");
+    let (base, hits) = serve("200 OK", "", gzip(&match_log(false)));
+    let url = log_url(&base);
+    ok(&dir, &["ingest", &url]);
+    let (_, stderr) = ok(&dir, &["ingest", &url]);
+    assert!(stderr.contains(&format!("unchanged {url}")), "{stderr}");
+    assert!(!stderr.contains("downloading"), "{stderr}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let (_, stderr) = ok(&dir, &["ingest", &url, "--redownload"]);
+    assert!(stderr.contains(&format!("loaded {url}")), "{stderr}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sql(&dir, "SELECT count(*) AS n FROM logs"),
+        [json!({"n": 1})]
+    );
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT count(*) AS n FROM records WHERE name = '/Shooter/Current'"
+        ),
+        [json!({"n": 2})]
+    );
+}
+
+#[test]
+fn ingest_url_404_reported_others_load() {
+    let dir = workspace("url-404");
+    let (missing, _) = serve("404 Not Found", "", b"nope".to_vec());
+    let missing = format!("{missing}/api/logs/download?key=gone.wpilog");
+    let (base, _) = serve("200 OK", "", match_log(false));
+    let url = log_url(&base);
+    let out = run(&dir, &["ingest", "logs", &missing, &url]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!("error: {missing}")), "{stderr}");
+    assert!(stderr.contains(&format!("loaded {url}")), "{stderr}");
+    assert_eq!(
+        sql(&dir, "SELECT count(*) AS n FROM logs"),
+        [json!({"n": 3})]
+    );
+    assert_eq!(cached_downloads(&dir), 0);
 }

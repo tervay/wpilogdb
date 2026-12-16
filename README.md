@@ -23,12 +23,14 @@ The script downloads the latest release to `~/.local/bin/wpilogdb` (on Windows, 
 ## Usage
 
 ```sh
-wpilogdb ingest PATH... [--db FILE] [-e GLOB ...] [-x GLOB ...]
+wpilogdb ingest PATH|URL... [--db FILE] [-e GLOB ...] [-x GLOB ...] [--redownload]
 wpilogdb sql QUERY [--db FILE]
 wpilogdb update
 ```
 
 `ingest` loads `.wpilog` files. A folder is searched recursively. The database defaults to `./wpilogdb.duckdb`. A log whose path, size and modification time are unchanged is skipped, and a changed log is loaded again, so you can re-run `ingest` after copying new logs in. `-e` and `-x` work like they do in wpilog2json: they keep or skip entries by name, for example `-x '*/Vision/*'` to keep the database small.
+
+`ingest` also takes http(s) URLs of logs. Each one is downloaded to the temp folder, gunzipped if needed, loaded, and then deleted, so a big batch doesn't fill the disk. This also deletes a copy that `wpilog2json` had cached for the same URL. A URL that's already in the database is skipped without a download, because a log's URL never changes. So a rerun makes no network requests. Pass `--redownload` to load known URLs again. For a URL-loaded log, `path` is the URL. `dir` and `file` are the URL's last two `/` segments, which for the Logs site are the event folder and file name. `event` and `match`, read from the log itself, are more reliable for grouping.
 
 `sql` runs one DuckDB query and prints one JSON object per row.
 
@@ -37,13 +39,19 @@ wpilogdb ingest ~/logs/necmp ~/logs/wcmp
 wpilogdb sql "SELECT event, match, stop - start AS seconds FROM logs ORDER BY path"
 ```
 
+To load every log from the 6324 Logs site (this assumes each key is safe to put in a URL as is):
+
+```sh
+curl -s https://logs.frc6324.com/api/logs | jq -r '.logs[].key | "https://logs.frc6324.com/api/logs/download?key=" + .' | xargs wpilogdb ingest
+```
+
 As a rough guide, 67 AdvantageKit match logs (95M records) load in about 25 seconds and make a 1.4 GB database. Most queries take well under a second.
 
 ## Tables
 
 | Table | Columns | |
 |---|---|---|
-| `logs` | `id, path, dir, file, event, match_type, match_number, match, fms, start, stop, git_sha, size, mtime` | One row per log. `dir` is the parent folder's name. `match` is like `Q98` or `E15`. Event and match info come from the DriverStation (or `NT:/FMSInfo`) signals in the log. |
+| `logs` | `id, path, dir, file, event, match_type, match_number, match, fms, start, stop, git_sha, size, mtime` | One row per log. `dir` is the parent folder's name. For a URL, `path` is the URL and `mtime` is null. `match` is like `Q98` or `E15`. Event and match info come from the DriverStation (or `NT:/FMSInfo`) signals in the log. |
 | `entries` | `log, name, type, metadata, count, first, last` | One row per signal per log, as in `wpilog2json info`. |
 | `records` | `log, t, name, num, str, json` | One row per logged value. `t` is in seconds. `num` holds numbers, and booleans as 1/0. `str` holds strings. `json` holds arrays, structs and JSON values. |
 | `periods` | `log, mode, start, stop` | Spans of `auto`, `teleop` and `disabled`, built from the Enabled and Autonomous signals. |

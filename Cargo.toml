@@ -7,9 +7,10 @@ license = "MIT"
 [dependencies]
 duckdb = { version = "1.20001.0", features = ["appender-arrow", "bundled", "json"] }
 lexopt = "0.3.2"
-wpilog2json = { git = "https://github.com/tervay/wpilog2json", tag = "v0.11.0" }
+wpilog2json = { git = "https://github.com/tervay/wpilog2json", tag = "v0.13.0" }
 
 [dev-dependencies]
+flate2 = "1"
 serde_json = "1"
 
 [profile.release]

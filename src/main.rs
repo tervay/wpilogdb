@@ -84,6 +84,22 @@ Examples:
     JOIN logs l ON l.id = r.log
     WHERE p.mode = 'teleop' AND r.name = '/SystemStats/BatteryVoltage'
     GROUP BY ALL ORDER BY volts
+
+  Battery voltage at each shooter current sample, aligned in time with ASOF JOIN
+  (one CTE per signal; ON takes equalities plus one inequality, so filter names in the CTEs):
+    WITH c AS (SELECT log, t, name, num FROM records WHERE name GLOB '/Shooter/*Current'),
+    v AS (SELECT log, t, num FROM records WHERE name = '/SystemStats/BatteryVoltage')
+    SELECT l.match, c.t, c.name, c.num AS amps, v.num AS volts
+    FROM c ASOF JOIN v ON v.log = c.log AND v.t <= c.t
+    JOIN logs l ON l.id = c.log
+    ORDER BY amps DESC LIMIT 10
+
+  A wide table of chosen signals, one row per AdvantageKit cycle, with PIVOT
+  (lines up only for signals logged on the same cycle, like AdvantageKit outputs; NULL means
+  not logged that cycle, often because it was unchanged; NT and DataLog signals need ASOF JOIN):
+    PIVOT (SELECT log, t, name, num FROM records
+      WHERE name IN ('/SystemStats/BatteryVoltage', '/SystemStats/BatteryCurrent'))
+    ON name USING first(num) GROUP BY log, t ORDER BY log, t
 "#;
 
 const VERSION: &str = concat!("wpilogdb ", env!("CARGO_PKG_VERSION"), "\n");

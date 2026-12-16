@@ -93,6 +93,25 @@ WHERE p.mode = 'teleop' AND r.name = '/SystemStats/BatteryVoltage'
 GROUP BY ALL ORDER BY volts
 ```
 
+Battery voltage at each shooter current sample. To line up two signals in time, use DuckDB's `ASOF JOIN` rather than writing your own window functions. Put each signal in its own CTE: `ASOF JOIN ... ON` accepts only equality conditions plus one inequality, so a name filter can't go in the `ON` clause.
+
+```sql
+WITH c AS (SELECT log, t, name, num FROM records WHERE name GLOB '/Shooter/*Current'),
+v AS (SELECT log, t, num FROM records WHERE name = '/SystemStats/BatteryVoltage')
+SELECT l.match, c.t, c.name, c.num AS amps, v.num AS volts
+FROM c ASOF JOIN v ON v.log = c.log AND v.t <= c.t
+JOIN logs l ON l.id = c.log
+ORDER BY amps DESC LIMIT 10
+```
+
+A wide table of chosen signals, one row per cycle, with `PIVOT`. Filter the names first. This lines up only for signals logged on the same cycle, which is true of AdvantageKit outputs. A NULL means the signal wasn't logged on that cycle, often because its value hadn't changed. NT and DataLog signals have their own timestamps, so use the `ASOF JOIN` above for those.
+
+```sql
+PIVOT (SELECT log, t, name, num FROM records
+  WHERE name IN ('/SystemStats/BatteryVoltage', '/SystemStats/BatteryCurrent'))
+ON name USING first(num) GROUP BY log, t ORDER BY log, t
+```
+
 The database is an ordinary DuckDB file, so the `duckdb` CLI and DuckDB libraries can open it too.
 
 ## Development

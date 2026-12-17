@@ -110,6 +110,12 @@ Examples:
 
 const VERSION: &str = concat!("wpilogdb ", env!("CARGO_PKG_VERSION"), "\n");
 
+const LOAD_ENTRIES: &str = "
+INSERT INTO entries
+SELECT ?, e.name, e.type, e.metadata, e.count, e.first, e.last
+FROM (SELECT unnest(entries) AS e FROM read_json({file}, columns = {
+    entries: 'STRUCT(name VARCHAR, type VARCHAR, metadata JSON, count BIGINT, first DOUBLE, last DOUBLE)[]'}))";
+
 const LOAD_LOG: &str = "
 INSERT INTO logs
 SELECT ?1, ?2, ?3, ?4, event, match_type, match_number,
@@ -210,6 +216,19 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
+fn decode(
+    cmd: &str,
+    log: &Path,
+    filters: &[String],
+    out: &mut (impl Write + Send),
+) -> Result<(), String> {
+    let args = [cmd.into(), log.as_os_str().to_owned()]
+        .into_iter()
+        .chain(filters.iter().map(OsString::from));
+    wpilog2json::run(args, out)
+        .map_err(|(wpilog2json::Error::Fatal(m) | wpilog2json::Error::Usage(_, m))| m)
+}
+
 enum Cell {
     Null,
     Num(f64),
@@ -219,7 +238,6 @@ enum Cell {
 
 struct Group {
     name: String,
-    ty: String,
     rows: Vec<(f64, Cell)>,
 }
 
@@ -229,24 +247,17 @@ struct Records {
     text: String,
 }
 
-struct Entry {
-    name: String,
-    ty: String,
-    count: i64,
-    first: f64,
-    last: f64,
-}
-
 /// Decoded log ready for a single writer to bulk-load via read_parquet.
 struct Staged {
     parquet: PathBuf,
+    /// `wpilog2json info` output, the only source of entry metadata.
+    info: PathBuf,
     shown: String,
     size: i64,
     mtime: Option<i64>,
     old_id: Option<i32>,
     start: Option<f64>,
     end: Option<f64>,
-    entries: Vec<Entry>,
     count: usize,
     started: Instant,
 }
@@ -272,7 +283,6 @@ impl Records {
                 slots.push(*by_name.entry(r.name.to_string()).or_insert_with(|| {
                     out.groups.push(Group {
                         name: r.name.to_string(),
-                        ty: r.ty.to_string(),
                         rows: Vec::new(),
                     });
                     out.groups.len() - 1
@@ -294,24 +304,6 @@ impl Records {
         })?;
         out.groups.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
-    }
-
-    fn entries(&self) -> Vec<Entry> {
-        self.groups
-            .iter()
-            .filter_map(|g| {
-                let mut times = g.rows.iter().map(|(t, _)| *t);
-                let first = times.next()?;
-                let (first, last) = times.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
-                Some(Entry {
-                    name: g.name.clone(),
-                    ty: g.ty.clone(),
-                    count: g.rows.len() as i64,
-                    first,
-                    last,
-                })
-            })
-            .collect()
     }
 
     fn start_end(&self) -> (Option<f64>, Option<f64>) {
@@ -489,20 +481,26 @@ fn stage_file(
     if mtime.is_some() && old.is_some_and(|(_, s, m)| s == size && m == mtime) {
         return Ok(None);
     }
+    let info = tmp.join(format!("{seq}.json"));
+    decode(
+        "info",
+        path,
+        filters,
+        &mut BufWriter::new(File::create(&info).map_err(|e| e.to_string())?),
+    )?;
     let records = Records::decode(path, filters)?;
     let (start, end) = records.start_end();
-    let entries = records.entries();
     let parquet = tmp.join(format!("{seq}.parquet"));
     let count = records.write_parquet(&parquet)?;
     Ok(Some(Staged {
         parquet,
+        info,
         shown,
         size,
         mtime,
         old_id: old.map(|(id, ..)| id),
         start,
         end,
-        entries,
         count,
         started,
     }))
@@ -526,12 +524,7 @@ fn import(db: &Connection, staged: Staged) -> Result<usize, String> {
             ),
             [id],
         )?;
-        {
-            let mut app = db.appender("entries")?;
-            for e in &staged.entries {
-                app.append_row(params![id, e.name, e.ty, None::<String>, e.count, e.first, e.last])?;
-            }
-        }
+        db.execute(&LOAD_ENTRIES.replace("{file}", &quoted(&staged.info)), [id])?;
         let name = |p: Option<&Path>| {
             p.map(|p| {
                 p.file_name()
@@ -556,6 +549,7 @@ fn import(db: &Connection, staged: Staged) -> Result<usize, String> {
         Ok(staged.count)
     })();
     let _ = fs::remove_file(&staged.parquet);
+    let _ = fs::remove_file(&staged.info);
     match result {
         Ok(count) => db.execute_batch("COMMIT").map(|_| count).map_err(sql),
         Err(e) => {
@@ -584,14 +578,22 @@ fn ingest(
         .map(|_| conn.try_clone())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+    remove_dead_staging();
     let tmp = std::env::temp_dir().join(format!("wpilogdb-{}", std::process::id()));
+    fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // Held until the end of ingest; the OS drops it if the process dies, which marks the folder as
+    // safe for a later ingest to delete.
+    let lock = File::create(tmp.join("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
     let bar = ProgressBar::new(logs.len() as u64);
     bar.set_style(
         ProgressStyle::with_template("{bar:40} {pos}/{len} [{elapsed_precise}] {msg}")
             .unwrap()
             .progress_chars("=>-"),
     );
-    let (tx, rx) = mpsc::channel::<Result<StageResult, String>>();
+    // Bounded so workers wait instead of piling staged files into the temp folder (often RAM) faster
+    // than the one writer imports them.
+    let (tx, rx) = mpsc::sync_channel::<Result<StageResult, String>>(1);
     let (logs_ref, next) = (&logs, &AtomicUsize::new(0));
     let ok = thread::scope(|s| {
         for (i, reader) in readers.into_iter().enumerate() {
@@ -653,8 +655,31 @@ fn ingest(
         ok
     });
     bar.finish_and_clear();
+    drop(lock);
     let _ = fs::remove_dir_all(&tmp);
     Ok(ok)
+}
+
+/// Deletes staging folders that ingests killed mid-run left in the temp folder. A folder whose
+/// lock file is not locked has no live owner; one without a lock file may belong to a running
+/// ingest from before the lock existed, so it is kept.
+fn remove_dead_staging() {
+    let Ok(dir) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("wpilogdb-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lock) = File::open(path.join("lock")) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            drop(lock);
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn sql(db: &Path, query: &str) -> Result<(), String> {

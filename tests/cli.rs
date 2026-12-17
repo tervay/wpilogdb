@@ -30,12 +30,12 @@ impl Writer {
         self.buf.extend(data);
     }
 
-    fn start(&mut self, name: &str, ty: &str) -> u32 {
+    fn start(&mut self, name: &str, ty: &str, metadata: &str) -> u32 {
         let id = self.next;
         self.next += 1;
         let mut d = vec![0];
         d.extend(id.to_le_bytes());
-        [name, ty, ""]
+        [name, ty, metadata]
             .iter()
             .for_each(|s| d.extend(lp(s.as_bytes())));
         self.append(0, 0, &d);
@@ -43,7 +43,7 @@ impl Writer {
     }
 
     fn series(&mut self, name: &str, ty: &str, points: &[(u64, Vec<u8>)]) {
-        let id = self.start(name, ty);
+        let id = self.start(name, ty, "");
         points.iter().for_each(|(t, d)| self.append(id, *t, d));
     }
 }
@@ -157,6 +157,9 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wpilogdb"))
         .current_dir(dir)
         .env("TMPDIR", dir)
+        // Windows reads its temp folder from TMP/TEMP, not TMPDIR.
+        .env("TMP", dir)
+        .env("TEMP", dir)
         .args(args)
         .output()
         .unwrap()
@@ -371,6 +374,46 @@ fn ingest_many_logs_without_poisoning_db() {
         sql(&dir, "SELECT count(*) AS n FROM logs"),
         [json!({"n": n})]
     );
+}
+
+#[test]
+fn ingest_keeps_entry_metadata() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("metadata");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut w = Writer::new();
+    let id = w.start("/Shooter/Current", "double", r#"{"source":"AdvantageKit"}"#);
+    w.append(id, 5 * S, &d(&[12.0]));
+    fs::write(dir.join("m.wpilog"), w.buf).unwrap();
+    ok(&dir, &["ingest", "m.wpilog"]);
+    assert_eq!(
+        sql(&dir, "SELECT metadata FROM entries"),
+        [json!({"metadata": {"source": "AdvantageKit"}})]
+    );
+}
+
+/// A killed ingest leaves its staging folder behind; the next ingest removes it, but never
+/// the folder of an ingest that is still running (which holds its lock file).
+#[test]
+fn ingest_removes_staging_left_by_killed_run() {
+    let dir = workspace("stale-staging");
+    let dead = dir.join("wpilogdb-dead");
+    fs::create_dir_all(dead.join("0")).unwrap();
+    fs::write(dead.join("lock"), "").unwrap();
+    fs::write(dead.join("0/7.parquet"), "staged").unwrap();
+    let live = dir.join("wpilogdb-live");
+    fs::create_dir_all(&live).unwrap();
+    let lock = fs::File::create(live.join("lock")).unwrap();
+    lock.lock().unwrap();
+    ok(&dir, &["ingest", "logs"]);
+    assert!(!dead.exists());
+    assert!(live.join("lock").exists());
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("wpilogdb-"))
+        .collect();
+    assert_eq!(left, ["wpilogdb-live"]);
 }
 
 #[test]

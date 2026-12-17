@@ -5,14 +5,20 @@ use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
-use duckdb::arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray};
-use duckdb::arrow::record_batch::RecordBatch;
+use arrow::array::{ArrayRef, Float64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
 use duckdb::{AccessMode, Config, Connection, params};
+use indicatif::{ProgressBar, ProgressStyle};
+use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use wpilog2json::Datum;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -104,17 +110,11 @@ Examples:
 
 const VERSION: &str = concat!("wpilogdb ", env!("CARGO_PKG_VERSION"), "\n");
 
-const LOAD_ENTRIES: &str = "
-INSERT INTO entries
-SELECT ?, e.name, e.type, e.metadata, e.count, e.first, e.last
-FROM (SELECT unnest(entries) AS e FROM read_json({file}, columns = {
-    entries: 'STRUCT(name VARCHAR, type VARCHAR, metadata JSON, count BIGINT, first DOUBLE, last DOUBLE)[]'}))";
-
 const LOAD_LOG: &str = "
 INSERT INTO logs
 SELECT ?1, ?2, ?3, ?4, event, match_type, match_number,
     CASE WHEN match_type <> 'None' AND match_number IS NOT NULL THEN left(match_type, 1) || match_number END,
-    fms, i.start, i.end, git_sha, ?5, ?6
+    fms, ?7, ?8, git_sha, ?5, ?6
 FROM (
     SELECT
         arg_max(str, t) FILTER (name IN ('/DriverStation/EventName', 'NT:/FMSInfo/EventName') AND str <> '') AS event,
@@ -124,7 +124,7 @@ FROM (
         coalesce(max(num) FILTER (name = '/DriverStation/FMSAttached'), 0) = 1 AS fms,
         arg_max(str, t) FILTER (name = '/RealMetadata/GitSHA') AS git_sha
     FROM records WHERE log = ?1
-), read_json({file}, columns = {start: 'DOUBLE', \"end\": 'DOUBLE'}) i";
+)";
 
 enum Cmd {
     Help,
@@ -210,19 +210,6 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
-fn decode(
-    cmd: &str,
-    log: &Path,
-    filters: &[String],
-    out: &mut (impl Write + Send),
-) -> Result<(), String> {
-    let args = [cmd.into(), log.as_os_str().to_owned()]
-        .into_iter()
-        .chain(filters.iter().map(OsString::from));
-    wpilog2json::run(args, out)
-        .map_err(|(wpilog2json::Error::Fatal(m) | wpilog2json::Error::Usage(_, m))| m)
-}
-
 enum Cell {
     Null,
     Num(f64),
@@ -230,10 +217,43 @@ enum Cell {
     Json(Range<usize>),
 }
 
+struct Group {
+    name: String,
+    ty: String,
+    rows: Vec<(f64, Cell)>,
+}
+
 #[derive(Default)]
 struct Records {
-    groups: Vec<(String, Vec<(f64, Cell)>)>,
+    groups: Vec<Group>,
     text: String,
+}
+
+struct Entry {
+    name: String,
+    ty: String,
+    count: i64,
+    first: f64,
+    last: f64,
+}
+
+/// Decoded log ready for a single writer to bulk-load via read_parquet.
+struct Staged {
+    parquet: PathBuf,
+    shown: String,
+    size: i64,
+    mtime: Option<i64>,
+    old_id: Option<i32>,
+    start: Option<f64>,
+    end: Option<f64>,
+    entries: Vec<Entry>,
+    count: usize,
+    started: Instant,
+}
+
+enum StageResult {
+    Staged(Staged),
+    Unchanged(String),
 }
 
 impl Records {
@@ -250,7 +270,11 @@ impl Records {
         wpilog2json::records(log, &globs("-e"), &globs("-x"), |r| {
             if r.index == slots.len() {
                 slots.push(*by_name.entry(r.name.to_string()).or_insert_with(|| {
-                    out.groups.push((r.name.to_string(), Vec::new()));
+                    out.groups.push(Group {
+                        name: r.name.to_string(),
+                        ty: r.ty.to_string(),
+                        rows: Vec::new(),
+                    });
                     out.groups.len() - 1
                 }));
             }
@@ -264,52 +288,138 @@ impl Records {
                 Datum::Str(s) => Cell::Str(push(s)),
                 Datum::Json(s) => Cell::Json(push(s)),
             };
-            out.groups[slots[r.index]].1.push((r.t as f64 / 1e6, cell));
+            out.groups[slots[r.index]]
+                .rows
+                .push((r.t as f64 / 1e6, cell));
         })?;
-        out.groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.groups.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
-    fn append(&self, db: &Connection, id: i32) -> duckdb::Result<usize> {
-        let mut app = db.appender("records")?;
-        for (name, rows) in &self.groups {
-            for batch in rows.chunks(1 << 16) {
-                let text = |json: bool| -> ArrayRef {
-                    Arc::new(StringArray::from_iter(batch.iter().map(|(_, c)| match c {
-                        Cell::Str(r) if !json => Some(&self.text[r.clone()]),
-                        Cell::Json(r) if json => Some(&self.text[r.clone()]),
-                        _ => None,
-                    })))
-                };
-                let num = batch.iter().map(|(_, c)| match c {
-                    Cell::Num(n) => Some(*n),
-                    _ => None,
-                });
-                let (t, n) = (batch.iter().map(|(t, _)| *t), batch.len());
-                let batch = RecordBatch::try_from_iter([
-                    ("log", Arc::new(Int32Array::from(vec![id; n])) as ArrayRef),
-                    ("t", Arc::new(Float64Array::from_iter_values(t))),
-                    ("name", Arc::new(StringArray::from(vec![name.as_str(); n]))),
-                    ("num", Arc::new(Float64Array::from_iter(num))),
-                    ("str", text(false)),
-                    ("json", text(true)),
-                ])
-                .map_err(|e| duckdb::Error::ToSqlConversionFailure(e.into()))?;
-                app.append_record_batch(batch)?;
+    fn entries(&self) -> Vec<Entry> {
+        self.groups
+            .iter()
+            .filter_map(|g| {
+                let mut times = g.rows.iter().map(|(t, _)| *t);
+                let first = times.next()?;
+                let (first, last) = times.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
+                Some(Entry {
+                    name: g.name.clone(),
+                    ty: g.ty.clone(),
+                    count: g.rows.len() as i64,
+                    first,
+                    last,
+                })
+            })
+            .collect()
+    }
+
+    fn start_end(&self) -> (Option<f64>, Option<f64>) {
+        let mut start = None;
+        let mut end = None;
+        for g in &self.groups {
+            if let (Some((first, _)), Some((last, _))) = (g.rows.first(), g.rows.last()) {
+                start = Some(start.map_or(*first, |s: f64| s.min(*first)));
+                end = Some(end.map_or(*last, |e: f64| e.max(*last)));
             }
         }
-        app.flush()?;
-        Ok(self.groups.iter().map(|(_, rows)| rows.len()).sum())
+        (start, end)
+    }
+
+    fn write_parquet(&self, path: &Path) -> Result<usize, String> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("t", DataType::Float64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("num", DataType::Float64, true),
+            Field::new("str", DataType::Utf8, true),
+            Field::new("json", DataType::Utf8, true),
+        ]));
+        // Temp sidecars: skip compression so workers spend CPU on decode, not snappy.
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let file = File::create(path).map_err(|e| e.to_string())?;
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props))
+            .map_err(|e| format!("parquet: {e}"))?;
+        let mut t = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        let mut num = Vec::new();
+        let mut strs: Vec<Option<&str>> = Vec::new();
+        let mut json: Vec<Option<&str>> = Vec::new();
+        let mut total = 0;
+        let flush = |writer: &mut ArrowWriter<File>,
+                     t: &mut Vec<f64>,
+                     names: &mut Vec<&str>,
+                     num: &mut Vec<Option<f64>>,
+                     strs: &mut Vec<Option<&str>>,
+                     json: &mut Vec<Option<&str>>|
+         -> Result<(), String> {
+            if t.is_empty() {
+                return Ok(());
+            }
+            let batch = RecordBatch::try_from_iter([
+                ("t", Arc::new(Float64Array::from_iter_values(t.drain(..))) as ArrayRef),
+                ("name", Arc::new(StringArray::from(std::mem::take(names))) as ArrayRef),
+                ("num", Arc::new(Float64Array::from(std::mem::take(num))) as ArrayRef),
+                ("str", Arc::new(StringArray::from(std::mem::take(strs))) as ArrayRef),
+                ("json", Arc::new(StringArray::from(std::mem::take(json))) as ArrayRef),
+            ])
+            .map_err(|e| format!("arrow batch: {e}"))?;
+            writer
+                .write(&batch)
+                .map_err(|e| format!("parquet write: {e}"))
+        };
+        for g in &self.groups {
+            for &(ts, ref cell) in &g.rows {
+                t.push(ts);
+                names.push(g.name.as_str());
+                match cell {
+                    Cell::Num(n) => {
+                        num.push(Some(*n));
+                        strs.push(None);
+                        json.push(None);
+                    }
+                    Cell::Str(r) => {
+                        num.push(None);
+                        strs.push(Some(&self.text[r.clone()]));
+                        json.push(None);
+                    }
+                    Cell::Json(r) => {
+                        num.push(None);
+                        strs.push(None);
+                        json.push(Some(&self.text[r.clone()]));
+                    }
+                    Cell::Null => {
+                        num.push(None);
+                        strs.push(None);
+                        json.push(None);
+                    }
+                }
+                total += 1;
+                if t.len() == 1 << 16 {
+                    flush(
+                        &mut writer, &mut t, &mut names, &mut num, &mut strs, &mut json,
+                    )?;
+                }
+            }
+        }
+        flush(
+            &mut writer, &mut t, &mut names, &mut num, &mut strs, &mut json,
+        )?;
+        writer.close().map_err(|e| format!("parquet close: {e}"))?;
+        Ok(total)
     }
 }
 
-fn load(
+fn stage(
     db: &Connection,
     log: &Path,
     filters: &[String],
     tmp: &Path,
+    seq: usize,
     redownload: bool,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<Staged>, String> {
+    let started = Instant::now();
     let Some(url) = url(log) else {
         let path = std::path::absolute(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -319,7 +429,7 @@ fn load(
             .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_micros() as i64);
         let shown = path.display().to_string();
-        return load_file(
+        return stage_file(
             db,
             &path,
             shown,
@@ -327,6 +437,8 @@ fn load(
             Some(mtime),
             filters,
             tmp,
+            seq,
+            started,
         );
     };
     // A log's URL names one log that never changes, so a known URL is skipped without a request.
@@ -338,15 +450,25 @@ fn load(
     }
     let file = wpilog2json::remote::fetch(url, redownload)?;
     let size = fs::metadata(&file).map_err(|e| e.to_string())?.len() as i64;
-    let result = load_file(db, &file, url.to_string(), size, None, filters, tmp);
+    let result = stage_file(
+        db,
+        &file,
+        url.to_string(),
+        size,
+        None,
+        filters,
+        tmp,
+        seq,
+        started,
+    );
     // Each download is a whole decompressed log, so keeping them would fill the temp folder.
     let _ = fs::remove_file(&file);
     result
 }
 
-/// Loads the log at `path` under the name `shown`, replacing an older row with that name
-/// unless its size and mtime match.
-fn load_file(
+/// Decodes the log at `path` under the name `shown` into a Parquet sidecar, unless an older
+/// row with that name already has the same size and mtime.
+fn stage_file(
     db: &Connection,
     path: &Path,
     shown: String,
@@ -354,7 +476,9 @@ fn load_file(
     mtime: Option<i64>,
     filters: &[String],
     tmp: &Path,
-) -> Result<Option<usize>, String> {
+    seq: usize,
+    started: Instant,
+) -> Result<Option<Staged>, String> {
     let old: Option<(i32, i64, Option<i64>)> = db
         .query_row(
             "SELECT id, size, mtime FROM logs WHERE path = ?",
@@ -365,26 +489,49 @@ fn load_file(
     if mtime.is_some() && old.is_some_and(|(_, s, m)| s == size && m == mtime) {
         return Ok(None);
     }
-    let info = tmp.join("info.json");
-    decode(
-        "info",
-        path,
-        filters,
-        &mut BufWriter::new(File::create(&info).map_err(|e| e.to_string())?),
-    )?;
     let records = Records::decode(path, filters)?;
+    let (start, end) = records.start_end();
+    let entries = records.entries();
+    let parquet = tmp.join(format!("{seq}.parquet"));
+    let count = records.write_parquet(&parquet)?;
+    Ok(Some(Staged {
+        parquet,
+        shown,
+        size,
+        mtime,
+        old_id: old.map(|(id, ..)| id),
+        start,
+        end,
+        entries,
+        count,
+        started,
+    }))
+}
+
+fn import(db: &Connection, staged: Staged) -> Result<usize, String> {
     let sql = |e: duckdb::Error| e.to_string();
     db.execute_batch("BEGIN").map_err(sql)?;
     let result = (|| {
-        if let Some((id, ..)) = old {
+        if let Some(id) = staged.old_id {
             for table in ["records", "entries"] {
                 db.execute(&format!("DELETE FROM {table} WHERE log = ?"), [id])?;
             }
             db.execute("DELETE FROM logs WHERE id = ?", [id])?;
         }
         let id: i32 = db.query_row("SELECT nextval('log_ids')", [], |r| r.get(0))?;
-        let count = records.append(db, id)?;
-        db.execute(&LOAD_ENTRIES.replace("{file}", &quoted(&info)), [id])?;
+        db.execute(
+            &format!(
+                "INSERT INTO records SELECT ?, t, name, num, str, json FROM read_parquet({})",
+                quoted(&staged.parquet)
+            ),
+            [id],
+        )?;
+        {
+            let mut app = db.appender("entries")?;
+            for e in &staged.entries {
+                app.append_row(params![id, e.name, e.ty, None::<String>, e.count, e.first, e.last])?;
+            }
+        }
         let name = |p: Option<&Path>| {
             p.map(|p| {
                 p.file_name()
@@ -394,21 +541,23 @@ fn load_file(
             })
         };
         db.execute(
-            &LOAD_LOG.replace("{file}", &quoted(&info)),
+            LOAD_LOG,
             params![
                 id,
-                shown,
-                name(Path::new(&shown).parent()),
-                name(Some(Path::new(&shown))),
-                size,
-                mtime
+                staged.shown,
+                name(Path::new(&staged.shown).parent()),
+                name(Some(Path::new(&staged.shown))),
+                staged.size,
+                staged.mtime,
+                staged.start,
+                staged.end,
             ],
         )?;
-        Ok(count)
+        Ok(staged.count)
     })();
-    let _ = fs::remove_file(&info);
+    let _ = fs::remove_file(&staged.parquet);
     match result {
-        Ok(count) => db.execute_batch("COMMIT").map(|_| Some(count)).map_err(sql),
+        Ok(count) => db.execute_batch("COMMIT").map(|_| count).map_err(sql),
         Err(e) => {
             let _ = db.execute_batch("ROLLBACK");
             Err(sql(e))
@@ -428,52 +577,83 @@ fn ingest(
     }
     let conn = Connection::open(db).map_err(|e| e.to_string())?;
     conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-    let conns = (0..INGEST_WORKERS)
+    // Bulk load does not need row order; skipping it speeds up INSERT FROM read_parquet.
+    conn.execute_batch("SET preserve_insertion_order=false; SET threads TO 8")
+        .map_err(|e| e.to_string())?;
+    let readers = (0..INGEST_WORKERS)
         .map(|_| conn.try_clone())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let tmp = std::env::temp_dir().join(format!("wpilogdb-{}", std::process::id()));
-    let (logs, next) = (&logs, &AtomicUsize::new(0));
-    let results: Vec<_> = thread::scope(|s| {
-        let workers: Vec<_> = conns
-            .into_iter()
-            .enumerate()
-            .map(|(i, conn)| {
-                let tmp = tmp.join(i.to_string());
-                s.spawn(move || work(&conn, logs, next, filters, &tmp, redownload))
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().unwrap()).collect()
-    });
-    let _ = fs::remove_dir_all(&tmp);
-    results.into_iter().try_fold(true, |ok, r| Ok(r? && ok))
-}
-
-fn work(
-    conn: &Connection,
-    logs: &[PathBuf],
-    next: &AtomicUsize,
-    filters: &[String],
-    tmp: &Path,
-    redownload: bool,
-) -> Result<bool, String> {
-    fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
-    let mut ok = true;
-    while let Some(log) = logs.get(next.fetch_add(1, Relaxed)) {
-        let started = Instant::now();
-        match load(conn, log, filters, tmp, redownload) {
-            Ok(Some(n)) => eprintln!(
-                "loaded {} ({n} records, {:.1}s)",
-                log.display(),
-                started.elapsed().as_secs_f64()
-            ),
-            Ok(None) => eprintln!("unchanged {}", log.display()),
-            Err(e) => {
-                ok = false;
-                eprintln!("error: {}: {e}", log.display());
-            }
+    let bar = ProgressBar::new(logs.len() as u64);
+    bar.set_style(
+        ProgressStyle::with_template("{bar:40} {pos}/{len} [{elapsed_precise}] {msg}")
+            .unwrap()
+            .progress_chars("=>-"),
+    );
+    let (tx, rx) = mpsc::channel::<Result<StageResult, String>>();
+    let (logs_ref, next) = (&logs, &AtomicUsize::new(0));
+    let ok = thread::scope(|s| {
+        for (i, reader) in readers.into_iter().enumerate() {
+            let tmp = tmp.join(i.to_string());
+            let tx = tx.clone();
+            let bar = bar.clone();
+            s.spawn(move || {
+                if let Err(e) = fs::create_dir_all(&tmp) {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+                loop {
+                    // Index is unique across workers; reuse it so Parquet sidecars never collide.
+                    let seq = next.fetch_add(1, Relaxed);
+                    let Some(log) = logs_ref.get(seq) else { break };
+                    bar.set_message(log.display().to_string());
+                    let msg = match stage(&reader, log, filters, &tmp, seq, redownload) {
+                        Ok(Some(staged)) => Ok(StageResult::Staged(staged)),
+                        Ok(None) => Ok(StageResult::Unchanged(log.display().to_string())),
+                        Err(e) => Err(format!("{}: {e}", log.display())),
+                    };
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+            });
         }
-    }
+        drop(tx);
+        // One writer: DuckDB can fatal on concurrent appender/optimistic writes.
+        let mut ok = true;
+        for msg in rx {
+            match msg {
+                Ok(StageResult::Staged(staged)) => {
+                    let shown = staged.shown.clone();
+                    let started = staged.started;
+                    match import(&conn, staged) {
+                        Ok(n) => bar.suspend(|| {
+                            eprintln!(
+                                "loaded {shown} ({n} records, {:.1}s)",
+                                started.elapsed().as_secs_f64()
+                            )
+                        }),
+                        Err(e) => {
+                            ok = false;
+                            bar.suspend(|| eprintln!("error: {shown}: {e}"));
+                        }
+                    }
+                }
+                Ok(StageResult::Unchanged(shown)) => {
+                    bar.suspend(|| eprintln!("unchanged {shown}"))
+                }
+                Err(e) => {
+                    ok = false;
+                    bar.suspend(|| eprintln!("error: {e}"));
+                }
+            }
+            bar.inc(1);
+        }
+        ok
+    });
+    bar.finish_and_clear();
+    let _ = fs::remove_dir_all(&tmp);
     Ok(ok)
 }
 

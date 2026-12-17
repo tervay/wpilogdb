@@ -1,12 +1,15 @@
 [package]
 name = "wpilogdb"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
 [dependencies]
-duckdb = { version = "1.20001.0", features = ["appender-arrow", "bundled", "json"] }
+arrow = { version = "60", default-features = false }
+duckdb = { version = "1.20001.0", features = ["appender-arrow", "bundled", "json", "parquet"] }
+indicatif = "0.18"
 lexopt = "0.3.2"
+parquet = { version = "60", default-features = false, features = ["arrow"] }
 wpilog2json = { git = "https://github.com/tervay/wpilog2json", tag = "v0.13.0" }
 
 [dev-dependencies]

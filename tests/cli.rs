@@ -349,6 +349,30 @@ fn bad_log_is_reported_and_others_load() {
     );
 }
 
+/// Many logs at once so parallel workers write together; catches DB poisoning from
+/// concurrent DuckDB appends (fatal "Partially optimistically written data").
+#[test]
+fn ingest_many_logs_without_poisoning_db() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("many");
+    let _ = fs::remove_dir_all(&dir);
+    let logs = dir.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let n = 24;
+    for i in 0..n {
+        fs::write(logs.join(format!("{i}.wpilog")), practice_log()).unwrap();
+    }
+    let (_, stderr) = ok(&dir, &["ingest", "logs"]);
+    assert!(
+        !stderr.contains("invalidated") && !stderr.contains("Partially optimistically"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("loaded ").count(), n, "{stderr}");
+    assert_eq!(
+        sql(&dir, "SELECT count(*) AS n FROM logs"),
+        [json!({"n": n})]
+    );
+}
+
 #[test]
 fn usage() {
     let dir = workspace("usage");

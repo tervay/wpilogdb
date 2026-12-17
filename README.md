@@ -45,7 +45,7 @@ To load every log from the 6324 Logs site (this assumes each key is safe to put 
 curl -s https://logs.frc6324.com/api/logs | jq -r '.logs[].key | "https://logs.frc6324.com/api/logs/download?key=" + .' | xargs wpilogdb ingest
 ```
 
-As a rough guide, 67 AdvantageKit match logs (95M records) load in about 25 seconds and make a 1.4 GB database. Most queries take well under a second.
+As a rough guide, 67 AdvantageKit match logs (95M records) load in about 17 seconds and make a 1.5 GB database. Most queries take well under a second.
 
 ## Tables
 

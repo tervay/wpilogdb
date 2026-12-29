@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -24,12 +24,12 @@ use wpilog2json::Datum;
 const SCHEMA: &str = include_str!("schema.sql");
 const INGEST_WORKERS: usize = 12;
 
-const HELP: &str = r#"Query many WPILib .wpilog files at once with SQL (DuckDB).
+const HELP: &str = r#"Query many WPILib logs at once with SQL (DuckDB).
 
 Usage: wpilogdb <COMMAND> [OPTIONS]
 
 Commands:
-  ingest PATH...  Load .wpilog files, folders of them (searched recursively), or http(s) URLs of logs
+  ingest PATH...  Load local or SSH files and folders, or HTTP URLs of logs
   sql QUERY       Run a DuckDB SQL query and print one JSON object per row
   update          Replace this executable with the latest release
 
@@ -44,6 +44,8 @@ Options:
 Ingest skips logs whose path, size and mtime are unchanged, and reloads changed ones.
 A URL already in the database is skipped without downloading it; --redownload loads it again.
 URLs are downloaded to the temp folder (gunzipped if needed) and the copy is deleted once loaded.
+Folder searches include .wpilog and .wpilogxz files.
+SSH folders (ssh://HOST/absolute/path) also include .wpilog.gz files.
 
 Tables:
   logs     id, path, dir, file, event, match_type, match_number, match, fms,
@@ -186,13 +188,6 @@ fn url(path: &Path) -> Option<&str> {
 }
 
 fn find(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    if url(path).is_some() {
-        // Two workers loading the same URL would share one cache file and delete it under each other.
-        if !out.iter().any(|p| p == path) {
-            out.push(path.to_path_buf());
-        }
-        return Ok(());
-    }
     if !path.is_dir() {
         out.push(path.to_path_buf());
         return Ok(());
@@ -202,9 +197,9 @@ fn find(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         .collect::<io::Result<_>>()?;
     children.sort();
     for child in children {
-        let wpilog = child
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wpilog"));
+        let wpilog = child.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("wpilog") || e.eq_ignore_ascii_case("wpilogxz")
+        });
         if child.is_dir() || wpilog {
             find(&child, out)?;
         }
@@ -403,6 +398,11 @@ impl Records {
     }
 }
 
+fn known_url(db: &Connection, url: &str) -> bool {
+    db.query_row("SELECT 1 FROM logs WHERE path = ?", [url], |_| Ok(()))
+        .is_ok()
+}
+
 fn stage(
     db: &Connection,
     log: &Path,
@@ -433,26 +433,30 @@ fn stage(
             started,
         );
     };
-    // A log's URL names one log that never changes, so a known URL is skipped without a request.
-    let known = db
-        .query_row("SELECT 1 FROM logs WHERE path = ?", [url], |_| Ok(()))
-        .is_ok();
-    if known && !redownload {
+    if !redownload && known_url(db, url) {
         return Ok(None);
     }
-    let file = wpilog2json::remote::fetch(url, redownload)?;
-    let size = fs::metadata(&file).map_err(|e| e.to_string())?.len() as i64;
-    let result = stage_file(
-        db,
-        &file,
-        url.to_string(),
-        size,
-        None,
-        filters,
-        tmp,
-        seq,
-        started,
-    );
+    let file = if url.starts_with("ssh://") {
+        let file = tmp.join(format!("{seq}.wpilog"));
+        wpilog2json::remote::download_ssh(url, &file)?;
+        file
+    } else {
+        wpilog2json::remote::fetch(url, redownload)?
+    };
+    let result = (|| {
+        let size = fs::metadata(&file).map_err(|e| e.to_string())?.len() as i64;
+        stage_file(
+            db,
+            &file,
+            url.to_string(),
+            size,
+            None,
+            filters,
+            tmp,
+            seq,
+            started,
+        )
+    })();
     // Each download is a whole decompressed log, so keeping them would fill the temp folder.
     let _ = fs::remove_file(&file);
     result
@@ -533,13 +537,22 @@ fn import(db: &Connection, staged: Staged) -> Result<usize, String> {
                     .into_owned()
             })
         };
+        let (dir, file) = if let Some(ssh) = staged.shown.strip_prefix("ssh://") {
+            let mut segments = ssh.split_once('/').map_or("", |(_, path)| path).rsplit('/');
+            let file = segments.next().map(str::to_owned);
+            let dir = segments.next().map(str::to_owned);
+            (dir, file)
+        } else {
+            let path = Path::new(&staged.shown);
+            (name(path.parent()), name(Some(path)))
+        };
         db.execute(
             LOAD_LOG,
             params![
                 id,
                 staged.shown,
-                name(Path::new(&staged.shown).parent()),
-                name(Some(Path::new(&staged.shown))),
+                dir,
+                file,
                 staged.size,
                 staged.mtime,
                 staged.start,
@@ -565,12 +578,30 @@ fn ingest(
     filters: &[String],
     redownload: bool,
 ) -> Result<bool, String> {
-    let mut logs = Vec::new();
-    for path in paths {
-        find(path, &mut logs).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
     let conn = Connection::open(db).map_err(|e| e.to_string())?;
     conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    let mut logs = Vec::new();
+    let mut discovery_ok = true;
+    for path in paths {
+        match url(path) {
+            Some(url)
+                if url.starts_with("ssh://")
+                    && (redownload || url.ends_with('/') || !known_url(&conn, url)) =>
+            {
+                match wpilog2json::remote::ssh_logs(url) {
+                    Ok(found) => logs.extend(found.into_iter().map(PathBuf::from)),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        discovery_ok = false;
+                    }
+                }
+            }
+            Some(_) => logs.push(path.to_path_buf()),
+            None => find(path, &mut logs).map_err(|e| format!("{}: {e}", path.display()))?,
+        }
+    }
+    let mut seen = HashSet::new();
+    logs.retain(|path| url(path).is_none() || seen.insert(path.clone()));
     // Bulk load does not need row order; skipping it speeds up INSERT FROM read_parquet.
     conn.execute_batch("SET preserve_insertion_order=false; SET threads TO 8")
         .map_err(|e| e.to_string())?;
@@ -623,7 +654,7 @@ fn ingest(
         }
         drop(tx);
         // One writer: DuckDB can fatal on concurrent appender/optimistic writes.
-        let mut ok = true;
+        let mut ok = discovery_ok;
         for msg in rx {
             match msg {
                 Ok(StageResult::Staged(staged)) => {

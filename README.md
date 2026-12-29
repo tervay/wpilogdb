@@ -28,9 +28,16 @@ wpilogdb sql QUERY [--db FILE]
 wpilogdb update
 ```
 
-`ingest` loads `.wpilog` files. A folder is searched recursively. The database defaults to `./wpilogdb.duckdb`. A log whose path, size and modification time are unchanged is skipped, and a changed log is loaded again, so you can re-run `ingest` after copying new logs in. `-e` and `-x` work like they do in wpilog2json: they keep or skip entries by name, for example `-x '*/Vision/*'` to keep the database small.
+`ingest` loads `.wpilog` and XZ-compressed `.wpilogxz` files. A folder is searched recursively. The database defaults to `./wpilogdb.duckdb`. A log whose path, size and modification time are unchanged is skipped, and a changed log is loaded again, so you can re-run `ingest` after copying new logs in. `-e` and `-x` work like they do in wpilog2json: they keep or skip entries by name, for example `-x '*/Vision/*'` to keep the database small.
 
 `ingest` also takes http(s) URLs of logs. Each one is downloaded to the temp folder, gunzipped if needed, loaded, and then deleted, so a big batch doesn't fill the disk. This also deletes a copy that `wpilog2json` had cached for the same URL. A URL that's already in the database is skipped without a download, because a log's URL never changes. So a rerun makes no network requests. Pass `--redownload` to load known URLs again. For a URL-loaded log, `path` is the URL. `dir` and `file` are the URL's last two `/` segments, which for the Logs site are the event folder and file name. `event` and `match`, read from the log itself, are more reliable for grouping.
+
+`ingest` also accepts SSH URLs for files and directories. It uses OpenSSH on your PATH with your SSH config and requires noninteractive authentication. Each directory scan recursively discovers `.wpilog`, `.wpilog.gz`, and `.wpilogxz` files. Known SSH URLs are skipped unless you pass `--redownload`. Downloads use temporary files and `logs.path` stores each full SSH URL. Quote paths with spaces or shell punctuation and write them literally.
+
+```sh
+wpilogdb ingest 'ssh://nas/mnt/user/frc/'
+wpilogdb ingest 'ssh://nas/mnt/user/frc/match.wpilog'
+```
 
 `sql` runs one DuckDB query and prints one JSON object per row.
 

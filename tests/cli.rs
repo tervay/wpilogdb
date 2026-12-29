@@ -539,6 +539,120 @@ fn ingest_url_skips_known_without_request() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ingest_ssh_discovers_new_logs_and_refreshes_known_logs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = workspace("ssh-ingest");
+    let remote = dir.join("remote logs");
+    let event = remote.join("event's logs");
+    fs::create_dir_all(&event).unwrap();
+    let existing = event.join("q5.wpilog");
+    let added = event.join("practice.wpilog.gz");
+    let compressed = event.join("sample.wpilogxz");
+    fs::write(&existing, match_log(false)).unwrap();
+    fs::write(event.join("notes.txt"), "skip me").unwrap();
+    let ssh = dir.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+[ "$FAIL_SSH" != 1 ] || exit 255
+while [ "$#" -gt 0 ] && [ "$1" != nas ]; do shift; done
+[ "$#" -gt 0 ] || exit 2
+shift
+exec sh -c "$*"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let ingest = |sources: &[&str], fail_ssh: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_wpilogdb"))
+            .current_dir(&dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", &path)
+            .env("FAIL_SSH", if fail_ssh { "1" } else { "0" })
+            .arg("ingest")
+            .args(sources)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    };
+    let folder = format!("ssh://nas{}/", remote.display());
+    let existing = format!("ssh://nas{}", existing.display());
+    let added_source = format!("ssh://nas{}", added.display());
+    let compressed_source = format!("ssh://nas{}", compressed.display());
+    assert!(ingest(&[&folder], false).contains(&format!("loaded {existing}")));
+    assert!(ingest(&[&existing], true).contains(&format!("unchanged {existing}")));
+
+    fs::write(event.join("q5.wpilog"), match_log(true)).unwrap();
+    fs::write(&added, gzip(&practice_log())).unwrap();
+    fs::write(&compressed, include_bytes!("fixtures/sample.wpilogxz")).unwrap();
+    let stderr = ingest(&[&folder, &existing], false);
+    assert!(stderr.contains(&format!("unchanged {existing}")));
+    assert!(stderr.contains(&format!("loaded {added_source}")));
+    assert!(stderr.contains(&format!("loaded {compressed_source}")));
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT count(*) AS n FROM records WHERE name = '/Extra'"
+        ),
+        [json!({"n": 0})],
+    );
+
+    assert!(ingest(&[&existing, "--redownload"], false).contains(&format!("loaded {existing}")));
+    assert_eq!(
+        sql(&dir, "SELECT path, dir, file FROM logs ORDER BY file"),
+        [
+            json!({"path": added_source, "dir": "event's logs", "file": "practice.wpilog.gz"}),
+            json!({"path": existing, "dir": "event's logs", "file": "q5.wpilog"}),
+            json!({"path": compressed_source, "dir": "event's logs", "file": "sample.wpilogxz"}),
+        ],
+    );
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT count(*) AS n FROM records WHERE name = '/Extra'"
+        ),
+        [json!({"n": 1})],
+    );
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT num FROM records WHERE name = '/speed' ORDER BY t"
+        ),
+        [json!({"num": 1.25}), json!({"num": 3.5})],
+    );
+}
+
+#[test]
+fn ingest_local_folder_discovers_wpilogxz() {
+    let dir = workspace("xz-ingest");
+    fs::write(
+        dir.join("logs/event/sample.WPILOGXZ"),
+        include_bytes!("fixtures/sample.wpilogxz"),
+    )
+    .unwrap();
+    ok(&dir, &["ingest", "logs"]);
+    assert_eq!(
+        sql(
+            &dir,
+            "SELECT file, num FROM records JOIN logs ON records.log = logs.id WHERE name = '/speed' ORDER BY t",
+        ),
+        [
+            json!({"file": "sample.WPILOGXZ", "num": 1.25}),
+            json!({"file": "sample.WPILOGXZ", "num": 3.5}),
+        ],
+    );
+}
+
 #[test]
 fn ingest_url_404_reported_others_load() {
     let dir = workspace("url-404");
